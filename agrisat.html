@@ -1,0 +1,850 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AgriSat: Cassava Yield Predictor</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+
+    <!-- Leaflet for Map Visualization -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+    <!-- Firebase Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+        import { getFirestore, doc, setDoc, collection, query, onSnapshot, serverTimestamp, setLogLevel, addDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+        
+        // Expose Firebase objects globally for use in the script section
+        window.firebase = {
+            initializeApp,
+            getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged,
+            getFirestore, doc, setDoc, collection, query, onSnapshot, serverTimestamp, addDoc
+        };
+        setLogLevel('Debug');
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f8fafc;
+        }
+
+        .header-gradient {
+            /* Lime green gradient for agriculture theme */
+            background: linear-gradient(135deg, #4d7c0f, #84cc16);
+        }
+
+        .alert-optimal {
+            background-color: #dcfce7;
+            color: #16a34a;
+        }
+
+        .alert-monitor {
+            background-color: #fef9c3;
+            color: #d97706;
+        }
+
+        .alert-critical {
+            background-color: #fee2e2;
+            color: #dc2626;
+        }
+        
+        /* New styling for recommendations */
+        .rec-critical { border-left: 4px solid #dc2626; }
+        .rec-high { border-left: 4px solid #f97316; }
+        .rec-medium { border-left: 4px solid #22c55e; }
+
+
+        .chart-container {
+            position: relative;
+            width: 100%;
+            max-width: 600px;
+            margin-left: auto;
+            margin-right: auto;
+            height: 350px;
+            max-height: 40vh;
+        }
+        
+        /* Set explicit height for the map container */
+        #map-container {
+            height: 300px;
+        }
+    </style>
+</head>
+
+<body class="text-slate-800">
+
+    <div id="app" class="max-w-6xl mx-auto p-4 sm:p-8">
+
+        <header class="header-gradient text-white p-6 sm:p-8 rounded-xl shadow-lg mb-8">
+            <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight">AgriSat: Cassava Yield POC</h1>
+            <p class="mt-1 text-lg opacity-90">Combining Satellite Data and Local Context for Predictive Farming (Tons/Hectare)</p>
+        </header>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+
+            <!-- Column 1: Input Controls -->
+            <section id="inputs" class="lg:col-span-1 bg-white p-6 rounded-xl shadow-2xl border-t-4 border-lime-600 space-y-6">
+                <h2 class="text-2xl font-bold border-b pb-3 mb-4 text-lime-800">1. Data Inputs & Context</h2>
+                <p class="text-sm text-slate-500">Adjust the simulated data inputs and local context for prediction.</p>
+                
+                <input type="text" id="farmer-name" placeholder="Name for History Log" required class="w-full p-3 border border-slate-300 rounded-lg focus:ring-lime-500 focus:border-lime-500">
+
+                <!-- NDVI -->
+                <div>
+                    <label for="ndvi" class="block text-lg font-semibold mb-2">NDVI (Vegetation Health) <span
+                            id="ndvi-value" class="float-right text-lime-600">65%</span></label>
+                    <input type="range" id="ndvi" min="0" max="100" value="65"
+                        class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer range-lg accent-lime-600"
+                        oninput="updateMapAndPredictor()">
+                    <p class="text-xs text-slate-500 mt-1">Satellite data from MODIS/Sentinel. Higher values = healthier canopy.</p>
+                </div>
+
+                <!-- SMAP Soil Moisture -->
+                <div>
+                    <label for="smap" class="block text-lg font-semibold mb-2">SMAP (Soil Moisture) <span
+                            id="smap-value" class="float-right text-blue-600">55%</span></label>
+                    <input type="range" id="smap" min="0" max="100" value="55"
+                        class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer range-lg accent-blue-600"
+                        oninput="updateMapAndPredictor()">
+                    <p class="text-xs text-slate-500 mt-1">Satellite data from SMAP. Critical for preventing drought stress.</p>
+                </div>
+
+                <!-- GPM Rainfall -->
+                <div>
+                    <label for="gpm" class="block text-lg font-semibold mb-2">GPM (Recent Rainfall) <span id="gpm-value"
+                            class="float-right text-sky-600">70%</span></label>
+                    <input type="range" id="gpm" min="0" max="100" value="70"
+                        class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer range-lg accent-sky-600"
+                        oninput="updateMapAndPredictor()">
+                    <p class="text-xs text-slate-500 mt-1">Satellite data from GPM. Measures short-term water input.</p>
+                </div>
+
+                <!-- MODIS LST -->
+                <div>
+                    <label for="lst" class="block text-lg font-semibold mb-2">LST (Temperature Stress) <span
+                            id="lst-value" class="float-right text-red-600">40%</span></label>
+                    <input type="range" id="lst" min="0" max="100" value="40"
+                        class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer range-lg accent-red-600"
+                        oninput="updateMapAndPredictor()">
+                    <p class="text-xs text-slate-500 mt-1">Satellite data from MODIS. High values = higher temperature stress (negative impact).</p>
+                </div>
+                
+                <!-- Days Since Planting (Local Context) -->
+                <div>
+                    <label for="dsp" class="block text-lg font-semibold mb-2">Days Since Planting (Local Context) <span
+                            id="dsp-value" class="float-right text-purple-600">180 days</span></label>
+                    <input type="range" id="dsp" min="0" max="400" value="180"
+                        class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer range-lg accent-purple-600"
+                        oninput="updateMapAndPredictor()">
+                    <p class="text-xs text-slate-500 mt-1">Crucial for yield prediction; simulates crop maturity curve.</p>
+                </div>
+
+                <!-- Soil Type (Local Context) -->
+                <div>
+                    <label for="soil-type" class="block text-lg font-semibold mb-2">Soil Type (Local Context) <span
+                            id="soil-type-value" class="float-right text-amber-700">Loam</span></label>
+                    <select id="soil-type"
+                        class="w-full p-3 border border-slate-300 rounded-lg focus:ring-amber-500 focus:border-amber-500"
+                        onchange="updateMapAndPredictor()">
+                        <option value="1.00">Loam (Default)</option>
+                        <option value="0.90">Sandy (Low water retention)</option>
+                        <option value="1.15">Clay (High water retention)</option>
+                        <option value="1.05">Silt (Moderate drainage)</option>
+                    </select>
+                    <p class="text-xs text-slate-500 mt-1">Impacts moisture retention and nutrient availability.</p>
+                </div>
+
+                <!-- GPS Location Input -->
+                <div>
+                    <h3 class="text-lg font-semibold mb-2 pt-4 border-t border-slate-200 text-emerald-800">Field Coordinates (GPS)</h3>
+                    <input type="text" id="lat-input" placeholder="Latitude (e.g., 2.2348)"
+                        class="w-full p-3 border border-slate-300 rounded-lg focus:ring-emerald-500 focus:border-emerald-500 mb-2"
+                        onchange="updateMapAndPredictor()">
+                    <input type="text" id="lon-input" placeholder="Longitude (e.g., 32.8992)"
+                        class="w-full p-3 border border-slate-300 rounded-lg focus:ring-emerald-500 focus:border-emerald-500"
+                        onchange="updateMapAndPredictor()">
+                    <p class="text-xs text-slate-500 mt-1">Enter coordinates to pinpoint your field on the map.</p>
+                </div>
+                
+                <button type="button" id="record-button" onclick="recordPrediction()" disabled
+                    class="w-full py-3 mt-4 bg-indigo-600 text-white font-bold rounded-lg shadow-xl transition duration-150 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed">
+                    System Loading...
+                </button>
+            </section>
+
+            <!-- Column 2 & 3: Output, Visualization, History, and Map -->
+            <section id="output" class="lg:col-span-2 space-y-8">
+
+                <!-- Prediction Box -->
+                <div class="bg-white p-6 rounded-xl shadow-md">
+                    <h2 class="text-2xl font-bold mb-4">Predicted Yield & Status</h2>
+                    <div
+                        class="flex flex-col sm:flex-row items-center justify-between p-6 rounded-lg border-2 border-slate-200">
+
+                        <div class="text-center sm:text-left mb-4 sm:mb-0">
+                            <p class="text-xl text-slate-500 font-medium">Estimated Cassava Yield</p>
+                            <p id="yield-display" class="text-6xl font-extrabold text-lime-700 mt-1">3.12</p>
+                            <p class="text-2xl text-slate-600">Tons per Hectare</p>
+                        </div>
+
+                        <div id="status-box"
+                            class="alert-optimal p-4 rounded-xl font-bold text-center w-full sm:w-auto min-w-[180px]">
+                            <p id="status-text" class="text-xl">Optimal Harvest</p>
+                            <p id="status-tip" class="text-sm font-medium mt-1">Everything looks good for a high yield.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Actionable Insights Section -->
+                <div class="bg-white p-6 rounded-xl shadow-md border-t-4 border-orange-500">
+                    <h2 class="text-2xl font-bold border-b pb-3 mb-4 text-orange-700">2. Actionable Insights & Guidance</h2>
+                    <p class="text-sm text-slate-500 mb-4">Based on the current inputs, here are the suggested actions prioritized by impact.</p>
+                    <div id="recommendations-container" class="space-y-4">
+                        <!-- Recommendations will be rendered here -->
+                        <div class="text-center py-4 text-slate-400">Yield is high. No immediate critical actions needed.</div>
+                    </div>
+                </div>
+
+                <!-- Hypothetical Scenario Testing (New Section) -->
+                <div class="bg-white p-6 rounded-xl shadow-md border-t-4 border-blue-600">
+                    <h2 class="text-2xl font-bold border-b pb-3 mb-4 text-blue-700">Hypothetical Scenario Test</h2>
+                    <p class="text-sm text-slate-500 mb-4">See your potential yield if you take action (e.g., irrigate to raise SMAP).</p>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+                        <div>
+                            <label for="hypo-metric" class="block text-sm font-medium text-slate-700">Target Metric</label>
+                            <select id="hypo-metric" class="w-full p-3 border border-slate-300 rounded-lg focus:ring-blue-500 focus:border-blue-500">
+                                <option value="smap">SMAP (Soil Moisture)</option>
+                                <option value="ndvi">NDVI (Health)</option>
+                                <option value="lst">LST (Temp Stress)</option>
+                                <option value="gpm">GPM (Rainfall)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="hypo-value" class="block text-sm font-medium text-slate-700">Target Value (0-100%)</label>
+                            <input type="number" id="hypo-value" min="0" max="100" value="90" class="w-full p-3 border border-slate-300 rounded-lg focus:ring-blue-500 focus:border-blue-500">
+                        </div>
+                        <button type="button" onclick="simulateImprovement()"
+                            class="w-full py-3 bg-blue-600 text-white font-bold rounded-lg shadow-md transition duration-150 hover:bg-blue-700">
+                            Simulate Yield Increase
+                        </button>
+                    </div>
+
+                    <div id="hypo-result-container" class="mt-4 p-4 rounded-lg bg-blue-50 border border-blue-200">
+                        <p id="hypo-result-text" class="text-lg font-semibold text-blue-800">Click 'Simulate Yield Increase' to test an intervention.</p>
+                    </div>
+                </div>
+
+
+                <!-- Map Section (Now section 3) -->
+                <div class="bg-white p-6 rounded-xl shadow-md border-t-4 border-emerald-600">
+                    <h2 class="text-2xl font-bold border-b pb-3 mb-4 text-emerald-800">3. Field Location Context (Map)</h2>
+                    <div id="map-container" class="h-80 w-full rounded-lg shadow-inner"></div>
+                </div>
+
+                <!-- Visualization (Now section 4) -->
+                <div class="bg-white p-6 rounded-xl shadow-md">
+                    <h2 class="text-2xl font-bold mb-4">4. Input Data Visualization</h2>
+                    <p class="text-sm text-slate-500 mb-4">The bar chart below shows the relative strength of the five
+                        inputs driving the prediction.</p>
+                    <div class="chart-container">
+                        <canvas id="predictionChart"></canvas>
+                    </div>
+                </div>
+                
+                <!-- History Log (Integrated Firebase) (Now section 5) -->
+                <div class="bg-white p-6 rounded-xl shadow-md border-t-4 border-indigo-600">
+                    <h2 class="text-2xl font-bold border-b pb-3 mb-4 text-indigo-800">5. Prediction History Log</h2>
+                    <p class="text-sm text-slate-500 mb-4">Simulation results saved by all users are listed here. Your User ID: <span id="user-id-display" class="font-mono text-xs bg-slate-100 px-2 py-1 rounded">...</span></p>
+                    <div id="history-container" class="space-y-3 max-h-[40vh] overflow-y-auto pr-2">
+                        <!-- History cards will be rendered here -->
+                        <div class="text-center py-8 text-slate-400">Connecting to real-time database...</div>
+                    </div>
+                </div>
+
+            </section>
+        </div>
+
+    </div>
+
+    <script>
+        let db, auth, userId;
+        let predictionChart;
+        let map, marker; // Global scope for Leaflet map and marker
+        let isSystemReady = false;
+        const APP_ID = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+        // Default location (Lira, Uganda)
+        const LIRA_CENTER = [2.2348, 32.8992]; 
+
+        const INPUT_ELEMENTS = {
+            ndvi: { label: 'NDVI (Health)', color: '#4d7c0f', display: 'ndvi-value' },
+            smap: { label: 'Soil Moisture', color: '#2563eb', display: 'smap-value' },
+            gpm: { label: 'Rainfall', color: '#0ea5e9', display: 'gpm-value' },
+            lst: { label: 'Temp Stress', color: '#dc2626', display: 'lst-value' },
+            dsp: { label: 'Days Since Planting', color: '#9333ea', display: 'dsp-value' } 
+        };
+
+        // Simulated weights from a hypothetical ML training session.
+        const MODEL_WEIGHTS = {
+            BIAS: 1.0, 
+            W_NDVI: 1.2, 
+            W_SMAP: 0.6, 
+            W_GPM: 0.2,  
+            W_LST: -1.8, 
+            // Coefficients for the DSP quadratic curve (Yield = a*DSP^2 + b*DSP)
+            W_DSP_LINEAR: 0.015,  
+            W_DSP_QUADRATIC: -0.00003,
+            W_SOIL: 1.0 
+        };
+
+        // --- Firebase Setup and Data Management ---
+
+        function getHistoryCollectionRef() {
+            return firebase.collection(db, `/artifacts/${APP_ID}/public/data/predictions`);
+        }
+
+        async function setupFirebaseAndAuth() {
+            const recordButton = document.getElementById('record-button');
+            recordButton.textContent = "Connecting to Database...";
+            recordButton.disabled = true;
+
+            try {
+                const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+                if (Object.keys(firebaseConfig).length === 0) {
+                    console.error("Firebase config not found.");
+                    document.getElementById('history-container').innerHTML = '<div class="text-center py-4 text-red-500">Configuration Error. Cannot initialize Firebase.</div>';
+                    return;
+                }
+
+                const app = firebase.initializeApp(firebaseConfig);
+                db = firebase.getFirestore(app);
+                auth = firebase.getAuth(app);
+                
+                await new Promise(resolve => {
+                    firebase.onAuthStateChanged(auth, async (user) => {
+                        if (user) {
+                            userId = user.uid;
+                            document.getElementById('user-id-display').textContent = userId;
+                            resolve();
+                        } else {
+                            const token = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+                            if (token) {
+                                await firebase.signInWithCustomToken(auth, token);
+                            } else {
+                                await firebase.signInAnonymously(auth);
+                            }
+                        }
+                    });
+                });
+
+                listenToPredictionHistory();
+                
+                isSystemReady = true;
+                recordButton.textContent = "Record Prediction to History";
+                recordButton.disabled = false;
+                document.getElementById('history-container').innerHTML = '<div class="text-center py-8 text-indigo-400">Loading history...</div>';
+
+            } catch (error) {
+                console.error("Firebase initialization or authentication failed:", error);
+                document.getElementById('user-id-display').textContent = 'AUTH ERROR';
+                recordButton.textContent = 'System Error';
+                document.getElementById('history-container').innerHTML = '<div class="text-center py-4 text-red-500">System error during initialization.</div>';
+            }
+        }
+
+        function listenToPredictionHistory() {
+            if (!db) return;
+            const historyRef = getHistoryCollectionRef();
+            const q = firebase.query(historyRef);
+
+            firebase.onSnapshot(q, (snapshot) => {
+                const history = [];
+                snapshot.forEach(doc => {
+                    history.push({ id: doc.id, ...doc.data() });
+                });
+                
+                history.sort((a, b) => {
+                    const dateA = a.timestamp ? (a.timestamp.toDate ? a.timestamp.toDate() : new Date(a.timestamp)) : new Date(0);
+                    const dateB = b.timestamp ? (b.timestamp.toDate ? b.timestamp.toDate() : new Date(b.timestamp)) : new Date(0);
+                    return dateB - dateA; 
+                });
+                
+                renderHistory(history.slice(0, 15)); 
+
+            }, (error) => {
+                console.error("Error listening to history:", error);
+                document.getElementById('history-container').innerHTML = '<div class="text-center py-4 text-red-500">Failed to load history data.</div>';
+            });
+        }
+
+        function renderHistory(history) {
+            const container = document.getElementById('history-container');
+            container.innerHTML = '';
+
+            if (history.length === 0) {
+                container.innerHTML = '<div class="text-center py-8 text-slate-400">No predictions recorded yet.</div>';
+                return;
+            }
+
+            history.forEach(run => {
+                const status = getStatusInfo(run.predictedYield || 0);
+                const date = run.timestamp ? 
+                    (run.timestamp.toDate ? run.timestamp.toDate().toLocaleString() : 'N/A') 
+                    : 'N/A';
+                const inputs = run.simulatedInputs || {};
+
+                const card = document.createElement('div');
+                card.className = `p-4 rounded-lg shadow-sm border border-slate-200 hover:shadow-md transition duration-150`;
+                card.innerHTML = `
+                    <div class="flex justify-between items-center pb-2 border-b border-slate-100">
+                        <h3 class="font-bold text-base text-indigo-700">${run.farmerName || 'Unknown User'}</h3>
+                        <span class="text-xs text-slate-500">${date}</span>
+                    </div>
+                    <div class="flex justify-between items-end pt-2">
+                        <div class="space-y-1">
+                            <p class="text-xs text-slate-500">Yield / Status</p>
+                            <p class="text-2xl font-extrabold text-lime-700">${(run.predictedYield || 0).toFixed(2)} T/ha</p>
+                            <span class="text-xs font-medium px-2 py-0.5 rounded-full ${status.className}">${status.text}</span>
+                        </div>
+                        <div class="text-right text-xs text-slate-600">
+                            <p class="mt-1">NDVI: ${inputs.ndvi || 0}% / DSP: ${inputs.dsp || 0} days / Soil: ${run.soilType || 'Loam'}</p>
+                            <p class="mt-0">User: ${run.userId ? run.userId.substring(0, 8) + '...' : 'N/A'}</p>
+                        </div>
+                    </div>
+                `;
+                container.appendChild(card);
+            });
+        }
+
+        async function recordPrediction() {
+            if (!isSystemReady || !db) return;
+            
+            const name = document.getElementById('farmer-name').value.trim();
+            if (!name) {
+                document.getElementById('farmer-name').classList.add('border-red-500', 'ring-red-500');
+                return;
+            } else {
+                document.getElementById('farmer-name').classList.remove('border-red-500', 'ring-red-500');
+            }
+
+            const inputs = getInputs();
+            const predictedYield = calculateYield(inputs);
+            const statusInfo = getStatusInfo(predictedYield);
+            
+            const soilSelect = document.getElementById('soil-type');
+            const selectedSoilText = soilSelect.options[soilSelect.selectedIndex].text.split(' ')[0];
+
+            const recordButton = document.getElementById('record-button');
+            recordButton.disabled = true;
+            recordButton.textContent = 'Saving...';
+
+            try {
+                const historyRef = getHistoryCollectionRef();
+                await firebase.addDoc(historyRef, {
+                    farmerName: name,
+                    userId: userId, 
+                    predictedYield: predictedYield,
+                    status: statusInfo.text,
+                    simulatedInputs: inputs,
+                    soilType: selectedSoilText, // Save the actual soil type name
+                    timestamp: firebase.serverTimestamp()
+                });
+                
+            } catch (error) {
+                console.error("Error recording prediction:", error);
+                recordButton.textContent = 'Save Failed (Check Console)';
+            } finally {
+                recordButton.disabled = false;
+                recordButton.textContent = 'Record Prediction to History';
+            }
+        }
+        
+        // --- Core ML and Chart Logic ---
+
+        /**
+         * The core yield calculation function.
+         */
+        function calculateYield(inputs) {
+            const { BIAS, W_NDVI, W_SMAP, W_GPM, W_LST, W_DSP_LINEAR, W_DSP_QUADRATIC } = MODEL_WEIGHTS;
+
+            // Normalize satellite inputs from 0-100 slider range to 0.0-1.0 range
+            const ndvi_norm = inputs.ndvi / 100;
+            const smap_norm = inputs.smap / 100;
+            const gpm_norm = inputs.gpm / 100;
+            const lst_norm = inputs.lst / 100;
+            
+            const dsp_value = inputs.dsp; 
+            const soilMultiplier = parseFloat(inputs.soilType); 
+
+            // 1. Satellite-based linear prediction part
+            const satellitePrediction = (W_NDVI * ndvi_norm) + (W_SMAP * smap_norm) + (W_GPM * gpm_norm) + (W_LST * lst_norm);
+            
+            // 2. Local Context (DSP) prediction part (Quadratic Model for Maturity Curve)
+            const dspPrediction = (W_DSP_QUADRATIC * dsp_value * dsp_value) + (W_DSP_LINEAR * dsp_value);
+
+            // 3. Combined Prediction
+            const predictedYield = (BIAS + satellitePrediction + dspPrediction) * soilMultiplier;
+
+            // Clamp the yield to a realistic range (0.0 to 5.5 T/Ha)
+            return Math.min(5.5, Math.max(0.0, predictedYield));
+        }
+
+        function getStatusInfo(yieldValue) {
+            if (yieldValue >= 4.0) {
+                return { text: 'Excellent Yield', tip: 'Favorable conditions suggest a high potential yield.', className: 'alert-optimal' };
+            } else if (yieldValue >= 2.5) {
+                return { text: 'Monitor Yield', tip: 'Moderate yield expected. Check SMAP/LST for improvements.', className: 'alert-monitor' };
+            } else {
+                return { text: 'CRITICAL ALERT', tip: 'Low yield warning! Immediate action (e.g., irrigation) recommended.', className: 'alert-critical' };
+            }
+        }
+        
+        /**
+         * Analyzes inputs and generates prioritized, actionable recommendations.
+         */
+        function generateRecommendations(inputs) {
+            const recs = [];
+            const smap_norm = inputs.smap / 100;
+            const lst_norm = inputs.lst / 100;
+            const ndvi_norm = inputs.ndvi / 100;
+            const soilType = document.getElementById('soil-type').options[document.getElementById('soil-type').selectedIndex].text.split(' ')[0];
+
+
+            // Adjust criticality based on soil type
+            let smapCriticalThreshold = 0.3;
+            let smapHighThreshold = 0.5;
+            if (soilType === 'Sandy') {
+                smapCriticalThreshold = 0.4; 
+                smapHighThreshold = 0.6;
+            } else if (soilType === 'Clay') {
+                smapCriticalThreshold = 0.2;
+                smapHighThreshold = 0.4;
+            }
+
+
+            // --- Priority 1: Water Stress (Critical for root crop) ---
+            if (smap_norm < smapCriticalThreshold || inputs.gpm < 30) {
+                recs.push({ action: 'IMMEDIATE IRRIGATION REQUIRED', priority: 1, detail: `Soil moisture (SMAP) is dangerously low, especially critical for ${soilType} soil. Water stress will severely reduce tuber size and quality.`, className: 'rec-critical' });
+            } else if (smap_norm < smapHighThreshold) {
+                recs.push({ action: 'High Priority Irrigation Plan', priority: 2, detail: `Soil moisture is below optimal. Prepare to irrigate immediately. ${soilType} soil will need quick water inputs.`, className: 'rec-high' });
+            }
+
+            // --- Priority 2: Temperature Stress (Major impact) ---
+            if (lst_norm > 0.7) {
+                recs.push({ action: 'CRITICAL HEAT MITIGATION', priority: 1, detail: 'Extremely high Land Surface Temperature (LST) is causing severe heat stress. Apply mulch or consider temporary shading.', className: 'rec-critical' });
+            } else if (lst_norm > 0.5) {
+                recs.push({ action: 'Heat Stress Monitoring', priority: 3, detail: 'LST is elevated. Ensure canopy closure is maximal and consider watering during cooler parts of the day.', className: 'rec-medium' });
+            }
+
+            // --- Priority 3: Crop Health/Nutrients (Corrective action) ---
+            if (ndvi_norm < 0.4) {
+                recs.push({ action: 'URGENT Pest/Disease/Nutrient Check', priority: 2, detail: 'Very low NDVI indicates serious health issues (pest, disease, or acute deficiency). Inspect field immediately.', className: 'rec-high' });
+            } else if (ndvi_norm < 0.6) {
+                let fert_detail = 'NDVI is low. Apply a balanced NPK fertilizer to boost foliage and root development.';
+                if (inputs.dsp < 120) {
+                    fert_detail = 'NDVI is slightly low in the vegetative phase. Apply a high-Nitrogen (N) top-up to encourage canopy growth.';
+                } else if (inputs.dsp > 180) {
+                    fert_detail = 'NDVI is lagging in the root development phase. Apply a fertilizer higher in Potassium (K) to support tuber bulking.';
+                }
+                recs.push({ action: 'Fertilizer Top-Up Recommended', priority: 3, detail: fert_detail, className: 'rec-medium' });
+            }
+
+            // --- Priority 4: Harvest Timing (Planning/Logistics) ---
+            const dsp = inputs.dsp;
+            if (dsp > 350) {
+                recs.push({ action: 'Harvest Imminent (Quality Risk)', priority: 1, detail: 'Crop is significantly past optimal harvest time. Quality and starch content will degrade quickly. **Harvest now**.', className: 'rec-critical' });
+            } else if (dsp >= 250 && dsp <= 350) {
+                recs.push({ action: 'Optimal Harvest Window', priority: 3, detail: 'Crop is mature. Plan labor and logistics for harvesting in the next 2-8 weeks to maximize yield and quality.', className: 'rec-medium' });
+            }
+            
+            // Sort by priority (1 is highest) and limit to top 4 actions
+            recs.sort((a, b) => a.priority - b.priority);
+
+            return recs.slice(0, 4);
+        }
+
+        function renderRecommendations(recommendations) {
+            const container = document.getElementById('recommendations-container');
+            container.innerHTML = '';
+
+            if (recommendations.length === 0) {
+                container.innerHTML = '<div class="p-4 bg-slate-50 text-slate-500 rounded-lg shadow-inner">Prediction is excellent. No immediate actions are critically needed. Continue monitoring.</div>';
+                return;
+            }
+
+            recommendations.forEach(rec => {
+                const card = document.createElement('div');
+                const priorityText = rec.priority === 1 ? 'CRITICAL' : rec.priority === 2 ? 'HIGH PRIORITY' : 'MEDIUM PRIORITY';
+                
+                card.className = `p-4 rounded-lg bg-white shadow-md border-r-4 ${rec.className}`;
+                card.innerHTML = `
+                    <p class="text-sm font-bold text-orange-600 uppercase">${priorityText}: ${rec.action}</p>
+                    <p class="text-slate-700 mt-1 text-sm">${rec.detail}</p>
+                `;
+                container.appendChild(card);
+            });
+        }
+        
+        /**
+         * Simulates a hypothetical intervention (e.g., irrigation) and calculates the resulting yield.
+         */
+        function simulateImprovement() {
+            const currentInputs = getInputs();
+            const currentYield = calculateYield(currentInputs);
+
+            const hypoMetric = document.getElementById('hypo-metric').value;
+            const hypoValueStr = document.getElementById('hypo-value').value;
+            let hypoValue = parseInt(hypoValueStr);
+            
+            const resultContainer = document.getElementById('hypo-result-container');
+            const resultText = document.getElementById('hypo-result-text');
+
+            // Input validation for target value
+            if (isNaN(hypoValue) || hypoValue < 0 || hypoValue > 100) {
+                resultContainer.className = 'mt-4 p-4 rounded-lg bg-red-50 border border-red-300';
+                resultText.innerHTML = '<span class="text-red-600 font-bold">Error: Please enter a valid target value between 0 and 100%.</span>';
+                return;
+            }
+
+            // Create hypothetical inputs by copying current inputs and overriding one metric
+            const hypotheticalInputs = { ...currentInputs };
+            // Ensure the override only applies to the percentage-based inputs (0-100)
+            if (['ndvi', 'smap', 'gpm', 'lst'].includes(hypoMetric)) {
+                hypotheticalInputs[hypoMetric] = hypoValue;
+            }
+
+            // Calculate hypothetical yield
+            const hypotheticalYield = calculateYield(hypotheticalInputs);
+
+            // Calculate difference
+            const increase = hypotheticalYield - currentYield;
+            const increasePercent = currentYield > 0.01 ? (increase / currentYield) * 100 : 0; // Avoid division by zero
+            
+            
+            // Render the results
+            if (increase > 0.01) {
+                resultContainer.className = 'mt-4 p-4 rounded-lg bg-emerald-50 border border-emerald-300';
+                resultText.innerHTML = `
+                    <p class="text-xl font-extrabold text-emerald-800">Potential Yield: ${hypotheticalYield.toFixed(2)} T/ha</p>
+                    <p class="text-lg text-emerald-700">Increase: +${increase.toFixed(2)} T/ha (${increasePercent.toFixed(1)}%)</p>
+                    <p class="text-sm text-slate-600 mt-2">Implementing this action (raising **${hypoMetric.toUpperCase()}** to **${hypoValue}%**) could significantly boost your harvest!</p>
+                `;
+            } else if (increase >= -0.01) {
+                // No significant change or slight decrease
+                resultContainer.className = 'mt-4 p-4 rounded-lg bg-yellow-50 border border-yellow-300';
+                resultText.innerHTML = `
+                    <p class="text-xl font-extrabold text-yellow-800">Potential Yield: ${hypotheticalYield.toFixed(2)} T/ha</p>
+                    <p class="text-md text-yellow-700">The simulated action has no significant impact at this time.</p>
+                    <p class="text-sm text-slate-600 mt-2">Your current **${hypoMetric.toUpperCase()}** value (${currentInputs[hypoMetric]}%) is already near the target of ${hypoValue}% or other factors (like DSP) are limiting the yield.</p>
+                `;
+            } else {
+                 // Negative change (e.g., simulating low NDVI)
+                resultContainer.className = 'mt-4 p-4 rounded-lg bg-red-50 border border-red-300';
+                resultText.innerHTML = `
+                    <p class="text-xl font-extrabold text-red-800">Potential Yield: ${hypotheticalYield.toFixed(2)} T/ha</p>
+                    <p class="text-md text-red-700">Warning: This action results in a negative impact.</p>
+                    <p class="text-sm text-slate-600 mt-2">Simulating this change (setting **${hypoMetric.toUpperCase()}** to **${hypoValue}%**) resulted in a decrease of ${increase.toFixed(2)} T/ha. This would likely degrade your final yield.</p>
+                `;
+            }
+        }
+
+
+        function getInputs() {
+            const inputs = {};
+            for (const id in INPUT_ELEMENTS) {
+                const inputElement = document.getElementById(id);
+                inputs[id] = parseInt(inputElement.value);
+            }
+            // Add soil type separately as it's a select element with a float value
+            inputs.soilType = document.getElementById('soil-type').value;
+            return inputs;
+        }
+
+        /**
+         * Core logic to read inputs, calculate prediction, and update UI (excluding map).
+         */
+        function updatePredictorLogic() {
+            const inputs = getInputs();
+            
+            // Collect slider values for the chart visualization
+            const sliderInputValues = Object.keys(INPUT_ELEMENTS).map(id => inputs[id]);
+
+            // Update display text for all inputs
+            for (const id in INPUT_ELEMENTS) {
+                const value = inputs[id];
+                const displayElement = document.getElementById(INPUT_ELEMENTS[id].display);
+                
+                if (id === 'dsp') {
+                    displayElement.textContent = `${value} days`;
+                } else {
+                    displayElement.textContent = `${value}%`;
+                }
+            }
+            
+            // Update soil type display text (non-slider input)
+            const soilSelect = document.getElementById('soil-type');
+            document.getElementById('soil-type-value').textContent = soilSelect.options[soilSelect.selectedIndex].text.split(' ')[0];
+
+
+            // 1. Calculate new yield
+            const newYield = calculateYield(inputs);
+            document.getElementById('yield-display').textContent = newYield.toFixed(2);
+
+            // 2. Update status and alert
+            const statusInfo = getStatusInfo(newYield);
+            document.getElementById('status-text').textContent = statusInfo.text;
+            document.getElementById('status-tip').textContent = statusInfo.tip;
+            document.getElementById('status-box').className = statusInfo.className + ' p-4 rounded-xl font-bold text-center w-full sm:w-auto min-w-[180px] transition duration-150';
+
+
+            // 3. Generate and render actionable recommendations
+            const recommendations = generateRecommendations(inputs);
+            renderRecommendations(recommendations);
+
+            // 4. Update Chart visualization
+            if (predictionChart) {
+                predictionChart.data.datasets[0].data = sliderInputValues;
+                predictionChart.update();
+            }
+            
+            // 5. Clear Hypothetical result on new slider input
+            document.getElementById('hypo-result-container').className = 'mt-4 p-4 rounded-lg bg-blue-50 border border-blue-200';
+            document.getElementById('hypo-result-text').innerHTML = 'Click \'Simulate Yield Increase\' to test an intervention.';
+        }
+        
+        // --- Map Setup (Leaflet.js) ---
+
+        function setupMap() {
+            // Check if map already exists to prevent re-initialization
+            if (map) return; 
+            
+            map = L.map('map-container').setView(LIRA_CENTER, 13); 
+
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '© OpenStreetMap contributors',
+                maxZoom: 19,
+            }).addTo(map);
+
+            // Initial marker 
+            marker = L.marker(LIRA_CENTER) 
+                .addTo(map)
+                .bindPopup('<b>Default Location (Lira, Uganda)</b><br>Enter coordinates above to change.')
+                .openPopup();
+
+            setTimeout(() => { map.invalidateSize(); }, 500);
+        }
+
+        /**
+         * Updates the map based on user's GPS coordinate input.
+         */
+        function updateMapLocation() {
+            const latInput = parseFloat(document.getElementById('lat-input').value.trim());
+            const lonInput = parseFloat(document.getElementById('lon-input').value.trim());
+
+            let newCenter = LIRA_CENTER;
+            let popupText = '<b>Default Location (Lira, Uganda)</b><br>Enter coordinates above to change.';
+
+            // Validate coordinates
+            if (!isNaN(latInput) && !isNaN(lonInput) && 
+                latInput >= -90 && latInput <= 90 && 
+                lonInput >= -180 && lonInput <= 180) {
+                
+                newCenter = [latInput, lonInput];
+                popupText = `<b>Custom Field Location</b><br>Lat: ${latInput.toFixed(4)}, Lon: ${lonInput.toFixed(4)}`;
+            }
+
+            if (map) {
+                // Adjust zoom level if coordinates are manually entered, for better context
+                const zoom = (newCenter[0] === LIRA_CENTER[0] && newCenter[1] === LIRA_CENTER[1]) ? 13 : 15;
+                map.setView(newCenter, zoom);
+                
+                if (marker) {
+                    marker.setLatLng(newCenter);
+                    marker.setPopupContent(popupText);
+                    marker.openPopup();
+                } else {
+                     marker = L.marker(newCenter) 
+                        .addTo(map)
+                        .bindPopup(popupText)
+                        .openPopup();
+                }
+            }
+        }
+        
+        // --- Chart Setup (Chart.js) ---
+
+        function setupChart() {
+            const ctx = document.getElementById('predictionChart').getContext('2d');
+            // Initial data only for the slider inputs
+            const initialData = ['ndvi', 'smap', 'gpm', 'lst', 'dsp'].map(id => parseInt(document.getElementById(id).value));
+
+            predictionChart = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: ['NDVI (Health)', 'Soil Moisture', 'Rainfall', 'Temp Stress', 'Days Since Planting'],
+                    datasets: [{
+                        label: 'Input Metric Value',
+                        data: initialData,
+                        backgroundColor: ['#4d7c0f', '#2563eb', '#0ea5e9', '#dc2626', '#9333ea'],
+                        borderColor: ['#4d7c0f', '#2563eb', '#0ea5e9', '#dc2626', '#9333ea'],
+                        borderWidth: 1
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: {
+                            beginAtZero: true,
+                            max: 400, 
+                            title: { display: true, text: 'Input Value' }
+                        }
+                    },
+                    plugins: {
+                        legend: { display: false },
+                        tooltip: {
+                            callbacks: {
+                                label: function (context) {
+                                    const label = context.label;
+                                    const value = context.parsed.y;
+                                    if (label.includes('Days Since Planting')) {
+                                        return `${label}: ${value} days`;
+                                    } else {
+                                        return `${label}: ${value}%`;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        /**
+         * Main handler called on every input change, updates both prediction and map.
+         */
+        function updateMapAndPredictor() {
+            updatePredictorLogic();
+            updateMapLocation();
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            setupChart();
+            setupMap(); 
+            updateMapAndPredictor(); // Initial run
+            setupFirebaseAndAuth(); 
+        });
+    </script>
+
+</body>
+
+</html>
